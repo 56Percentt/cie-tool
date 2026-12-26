@@ -137,7 +137,12 @@ def match_company(
     # 3) keep organizations (avoids fruit, units, species, etc.)
     removed_by_org_filter = False
     if candidates:
-        kept = [c for c in candidates if _looks_like_org_by_text(c.get("label", ""), c.get("description", ""))]
+        # Domain results are already limited to organizations by the Wikidata query
+        kept = [
+            c for c in candidates
+            if c.get("source") == "wikidata_domain"
+            or _looks_like_org_by_text(c.get("label", ""), c.get("description", ""))
+        ]
         if not kept:
             flags = client.orgish_flags([c["entity_id"] for c in candidates])
             if flags is None:  # type check unavailable: drop only the obvious non-organizations
