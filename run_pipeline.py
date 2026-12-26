@@ -10,92 +10,9 @@ import yaml
 from src.preprocess import preprocess_input_csv
 from src.utils import SimpleJsonCache
 from src.wikidata_client import WikidataClient
-from src.matching import MatchConfig, score_candidates, classify_status, match_reason
+from src.matcher import match_company
+from src.matching import MatchConfig
 from src.enrichment import build_outputs
-
-
-_GEO_TOKENS = {
-    "afghanistan","albania","algeria","angola","argentina","armenia","australia","austria","azerbaijan",
-    "bahrain","bangladesh","belarus","belgium","bolivia","brazil","bulgaria","cambodia","cameroon","canada",
-    "chile","china","colombia","croatia","cuba","cyprus","czech","denmark","dominican","ecuador","egypt",
-    "ethiopia","finland","france","gabon","georgia","germany","ghana","greece","guatemala","haiti","honduras",
-    "hong","kong","hungary","iceland","india","indonesia","iran","iraq","ireland","israel","italy","jamaica",
-    "japan","jordan","kazakhstan","kenya","kuwait","kyrgyzstan","laos","latvia","lebanon","libya","lithuania",
-    "luxembourg","macedonia","madagascar","malaysia","maldives","mali","malta","mexico","moldova","mongolia",
-    "morocco","mozambique","myanmar","namibia","nepal","netherlands","new","zealand","nicaragua","niger","nigeria",
-    "norway","oman","pakistan","panama","paraguay","peru","philippines","poland","portugal","qatar","romania",
-    "russia","rwanda","saudi","arabia","senegal","serbia","singapore","slovakia","slovenia","somalia","south",
-    "africa","spain","sri","lanka","sudan","sweden","switzerland","syria","taiwan","tajikistan","tanzania",
-    "thailand","tunisia","turkey","uganda","ukraine","united","arab","emirates","uae","united","kingdom","uk",
-    "united","states","usa","uruguay","uzbekistan","venezuela","vietnam","yemen","zambia","zimbabwe",
-}
-
-def _fallback_name_queries(normalized_name: str, original_name: str) -> list[str]:
-    q = (normalized_name or "").strip()
-    orig = (original_name or "").strip()
-    out: list[str] = []
-    if orig and orig.lower() != q.lower():
-        out.append(orig)
-
-    tokens = [t for t in q.split() if t]
-    if len(tokens) >= 3:
-        out.append(" ".join(tokens[:-1]))
-
-    if tokens:
-        trimmed = tokens[:]
-        while trimmed and trimmed[-1] in _GEO_TOKENS:
-            trimmed = trimmed[:-1]
-        no_geo = " ".join(trimmed).strip()
-        if no_geo and no_geo.lower() != q.lower():
-            out.append(no_geo)
-        if no_geo and not no_geo.lower().startswith("the "):
-            out.append("the " + no_geo)
-
-    if q and not q.lower().startswith("the "):
-        out.append("the " + q)
-
-    seen = set()
-    uniq: list[str] = []
-    for s in out:
-        s2 = (s or "").strip()
-        if not s2:
-            continue
-        key = s2.lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        uniq.append(s2)
-        if len(uniq) >= 4:
-            break
-    return uniq
-
-
-_ORG_POS_HINTS = (
-    "company", "corporation", "multinational", "public company", "private company",
-    "bank", "airline", "telecommunications", "telecom", "insurance", "financial",
-    "retailer", "manufacturer", "manufacturing", "holding company", "enterprise",
-    "organization", "organisation", "firm", "startup", "subsidiary",
-)
-
-_NON_ORG_NEG_HINTS = (
-    "fruit", "unit", "si unit", "metric unit", "set of letters", "alphabet",
-    "letter", "chemical element", "genus", "species", "food", "plant",
-)
-
-def _looks_like_org_by_text(label: str, description: str) -> bool:
-    l = (label or "").lower()
-    d = (description or "").lower()
-
-    if any(k in d for k in _NON_ORG_NEG_HINTS) and not any(k in d for k in _ORG_POS_HINTS):
-        return False
-
-    if any(k in d for k in _ORG_POS_HINTS):
-        return True
-
-    if any(t in l.split() for t in ("inc", "inc.", "corp", "corp.", "ltd", "ltd.", "plc", "group", "bank", "airways")):
-        return True
-
-    return False
 
 
 DATA_DICTIONARY = [
@@ -104,7 +21,7 @@ DATA_DICTIONARY = [
     ("normalized_name", "Normalized company name used for retrieval/matching.", "string"),
     ("normalized_domain", "Domain extracted from input website (if provided).", "string/blank"),
 
-    ("match_status", "Confidence bucket: HIGH/MEDIUM/LOW/WEAK. NO_MATCH means no viable candidate was found.", "categorical"),
+    ("match_status", "Confidence bucket: HIGH/MEDIUM/LOW/WEAK. HIGH needs a matching website domain. NO_MATCH means no viable candidate was found. ERROR means Wikidata could not be reached.", "categorical"),
     ("match_confidence", "Probability-like match score (0–1).", "float"),
     ("match_reason_top", "Reason label for top match (domain_match/strong_name_match/ambiguous_name).", "string"),
     ("matched_entity_id", "Wikidata entity id (QID) for selected match.", "string/blank"),
@@ -190,7 +107,7 @@ def main() -> None:
     print("Starting pipeline...", flush=True)
 
     enriched_rows = []
-    stats = {"HIGH": 0, "MEDIUM": 0, "LOW": 0, "WEAK": 0, "NO_MATCH": 0}
+    stats = {"HIGH": 0, "MEDIUM": 0, "LOW": 0, "WEAK": 0, "NO_MATCH": 0, "ERROR": 0}
 
     with open(out_audit, "w", encoding="utf-8") as audit_f:
         for i, (_, r) in enumerate(df.iterrows(), start=1):
@@ -198,94 +115,9 @@ def main() -> None:
             if i % 50 == 0:
                 print(f"Processed {i} rows in {time.time() - t0:.1f}s", flush=True)
 
-            q = base_row.get("normalized_name") or ""
-            domain = base_row.get("normalized_domain")
-
-            domain_candidates = client.search_candidates_by_domain(domain, top_k=int(wd_cfg["top_k"])) if domain else []
-            name_candidates = client.search_candidates(q, top_k=int(wd_cfg["top_k"]))
-
-            if not name_candidates:
-                for fq in _fallback_name_queries(q, base_row.get("input_company_name") or ""):
-                    if fq.strip().lower() == (q or "").strip().lower():
-                        continue
-                    name_candidates = client.search_candidates(fq, top_k=int(wd_cfg["top_k"]))
-                    if name_candidates:
-                        break
-
-            seen = set()
-            candidates = []
-            for c in domain_candidates + name_candidates:
-                qid = c.get("entity_id")
-                if not qid or qid in seen:
-                    continue
-                seen.add(qid)
-                candidates.append(c)
-
-            removed_by_org_filter = False
-            if candidates:
-                hinted_org = [c for c in candidates if _looks_like_org_by_text(c.get("label", ""), c.get("description", ""))]
-                if hinted_org:
-                    candidates = hinted_org
-                else:
-                    flags = client.orgish_flags([c.get("entity_id") for c in candidates if c.get("entity_id")])
-                    if flags is not None:
-                        org_only = [c for c in candidates if flags.get(c.get("entity_id"), False)]
-                        if org_only:
-                            candidates = org_only
-                        else:
-                            candidates = []
-                            removed_by_org_filter = True
-
-            if domain:
-                for c in candidates:
-                    if c.get("candidate_website"):
-                        continue
-                    qid = c.get("entity_id")
-                    if qid:
-                        mini = client.enrich_entity_minimal(qid)
-                        c["candidate_website"] = mini.get("matched_website")
-
-            scored = score_candidates(
-                normalized_name=base_row.get("normalized_name", ""),
-                normalized_domain=domain,
-                candidates=candidates,
-                cfg=mc,
-            )
-
-            if scored:
-                top_conf = float(scored[0]["confidence"])
-                status = classify_status(top_conf, mc)
-                top_features = scored[0].get("features", {}) or {}
-                reason = match_reason(top_features)
-                top_qid = scored[0].get("entity_id")
-
-                if status == "WEAK" and top_qid and top_features.get("domain_match", 0.0) >= 1.0:
-                    is_orgish = True
-                    try:
-                        flags = client.orgish_flags([top_qid]) or {}
-                        if flags:
-                            is_orgish = bool(flags.get(top_qid, False))
-                    except Exception:
-                        pass
-                    if is_orgish:
-                        status = "LOW"
-                        reason = "domain_match_override"
-
-                enrichment = client.enrich_entity(top_qid) if (status != "NO_MATCH" and top_qid) else {}
-            else:
-                top_conf = 0.0
-                status = "NO_MATCH"
-                reason = "no_org_candidates" if removed_by_org_filter else "no_candidates"
-                enrichment = {}
-
-            enriched_row, audit = build_outputs(
-                base_row=base_row,
-                scored_candidates=scored,
-                top_enrichment=enrichment,
-                match_status=status,
-                match_confidence=top_conf,
-                match_reason_top=reason,
-            )
+            match = match_company(base_row, client, mc, top_k=int(wd_cfg["top_k"]))
+            enriched_row, audit = build_outputs(base_row=base_row, **match)
+            status = match["match_status"]
 
             enriched_rows.append(enriched_row)
             stats[status] += 1
@@ -323,7 +155,7 @@ def main() -> None:
     md.append("# CIE MVP Run Summary\n\n")
     md.append(f"- Total rows: {total}\n")
     md.append(
-        f"- HIGH: {stats['HIGH']} | MEDIUM: {stats['MEDIUM']} | LOW: {stats['LOW']} | WEAK: {stats['WEAK']} | NO_MATCH: {stats['NO_MATCH']}\n"
+        f"- HIGH: {stats['HIGH']} | MEDIUM: {stats['MEDIUM']} | LOW: {stats['LOW']} | WEAK: {stats['WEAK']} | NO_MATCH: {stats['NO_MATCH']} | ERROR: {stats['ERROR']}\n"
     )
     md.append(f"- Average match confidence: {avg_conf:.3f}\n")
     md.append(f"- Average field coverage score: {avg_cov:.3f}\n")

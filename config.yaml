@@ -10,7 +10,7 @@ io:
 retrieval:
   provider: "wikidata"
   top_k: 5
-  user_agent: "CIE-Tool/1.0 (ML course MVP; contact: student@example.com)"
+  user_agent: "CIE-Tool/1.0 (https://github.com/56Percentt/cie-tool)"
   throttle_seconds: 0.2
 
 matching:

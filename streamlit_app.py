@@ -1,10 +1,7 @@
 from __future__ import annotations
 
-import io
-import json
 import os
 import time
-from dataclasses import asdict
 from pathlib import Path
 from typing import Callable, Optional, Tuple
 
@@ -12,97 +9,11 @@ import pandas as pd
 import streamlit as st
 
 from src.enrichment import build_outputs
-from src.matching import MatchConfig, classify_status, match_reason, score_candidates
+from src.matcher import match_company
+from src.matching import MatchConfig
 from src.preprocess import clean_website, extract_domain, normalize_company_name
 from src.utils import SimpleJsonCache, safe_str
 from src.wikidata_client import WikidataClient
-
-
-# -----------------------------
-# Small helpers copied from run_pipeline.py
-# -----------------------------
-_GEO_TOKENS = {
-    "afghanistan","albania","algeria","angola","argentina","armenia","australia","austria","azerbaijan",
-    "bahrain","bangladesh","belarus","belgium","bolivia","brazil","bulgaria","cambodia","cameroon","canada",
-    "chile","china","colombia","croatia","cuba","cyprus","czech","denmark","dominican","ecuador","egypt",
-    "ethiopia","finland","france","gabon","georgia","germany","ghana","greece","guatemala","haiti","honduras",
-    "hong","kong","hungary","iceland","india","indonesia","iran","iraq","ireland","israel","italy","jamaica",
-    "japan","jordan","kazakhstan","kenya","kuwait","kyrgyzstan","laos","latvia","lebanon","libya","lithuania",
-    "luxembourg","macedonia","madagascar","malaysia","maldives","mali","malta","mexico","moldova","mongolia",
-    "morocco","mozambique","myanmar","namibia","nepal","netherlands","new","zealand","nicaragua","niger","nigeria",
-    "norway","oman","pakistan","panama","paraguay","peru","philippines","poland","portugal","qatar","romania",
-    "russia","rwanda","saudi","arabia","senegal","serbia","singapore","slovakia","slovenia","somalia","south",
-    "africa","spain","sri","lanka","sudan","sweden","switzerland","syria","taiwan","tajikistan","tanzania",
-    "thailand","tunisia","turkey","uganda","ukraine","united","arab","emirates","uae","united","kingdom","uk",
-    "united","states","usa","uruguay","uzbekistan","venezuela","vietnam","yemen","zambia","zimbabwe",
-}
-
-def _fallback_name_queries(normalized_name: str, original_name: str) -> list[str]:
-    q = (normalized_name or "").strip()
-    orig = (original_name or "").strip()
-    out: list[str] = []
-    if orig and orig.lower() != q.lower():
-        out.append(orig)
-
-    tokens = [t for t in q.split() if t]
-    if len(tokens) >= 3:
-        out.append(" ".join(tokens[:-1]))
-
-    if tokens:
-        trimmed = tokens[:]
-        while trimmed and trimmed[-1] in _GEO_TOKENS:
-            trimmed = trimmed[:-1]
-        no_geo = " ".join(trimmed).strip()
-        if no_geo and no_geo.lower() != q.lower():
-            out.append(no_geo)
-        if no_geo and not no_geo.lower().startswith("the "):
-            out.append("the " + no_geo)
-
-    if q and not q.lower().startswith("the "):
-        out.append("the " + q)
-
-    seen = set()
-    uniq: list[str] = []
-    for s in out:
-        s2 = (s or "").strip()
-        if not s2:
-            continue
-        key = s2.lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        uniq.append(s2)
-        if len(uniq) >= 4:
-            break
-    return uniq
-
-
-_ORG_POS_HINTS = (
-    "company", "corporation", "multinational", "public company", "private company",
-    "bank", "airline", "telecommunications", "telecom", "insurance", "financial",
-    "retailer", "manufacturer", "manufacturing", "holding company", "enterprise",
-    "organization", "organisation", "firm", "startup", "subsidiary",
-)
-
-_NON_ORG_NEG_HINTS = (
-    "fruit", "unit", "si unit", "metric unit", "set of letters", "alphabet",
-    "letter", "chemical element", "genus", "species", "food", "plant",
-)
-
-def _looks_like_org_by_text(label: str, description: str) -> bool:
-    l = (label or "").lower()
-    d = (description or "").lower()
-
-    if any(k in d for k in _NON_ORG_NEG_HINTS) and not any(k in d for k in _ORG_POS_HINTS):
-        return False
-
-    if any(k in d for k in _ORG_POS_HINTS):
-        return True
-
-    if any(t in l.split() for t in ("inc", "inc.", "corp", "corp.", "ltd", "ltd.", "plc", "group", "bank", "airways")):
-        return True
-
-    return False
 
 
 # -----------------------------
@@ -233,113 +144,12 @@ def run_cie(
     for i, (_, r) in enumerate(prep_df.iterrows(), start=1):
         base_row = r.to_dict()
 
-        q = base_row.get("normalized_name") or ""
-        domain = base_row.get("normalized_domain") or None
+        row_log = log_cb if log_cb and (i == 1 or i % log_every == 0 or i == total) else None
+        if row_log:
+            row_log(f"[{i}/{total}] {safe_str(base_row.get('input_company_name'))} • domain={safe_str(base_row.get('normalized_domain')) or '-'}")
 
-        if log_cb and (i == 1 or i % log_every == 0 or i == total):
-            company_disp = safe_str(base_row.get("input_company_name"))
-            domain_disp = safe_str(domain)
-            log_cb(f"[{i}/{total}] {company_disp} • domain={domain_disp or '-'}")
-
-        # 1) candidates by domain (if provided) + by name
-        domain_candidates = client.search_candidates_by_domain(domain, top_k=top_k) if domain else []
-        name_candidates = client.search_candidates(q, top_k=top_k)
-
-        if not name_candidates:
-            for fq in _fallback_name_queries(q, base_row.get("input_company_name") or ""):
-                if fq.strip().lower() == (q or "").strip().lower():
-                    continue
-                name_candidates = client.search_candidates(fq, top_k=top_k)
-                if name_candidates:
-                    if log_cb:
-                        log_cb(f"    fallback name query: {fq}")
-                    break
-
-        # 2) dedupe candidates
-        seen = set()
-        candidates = []
-        for c in domain_candidates + name_candidates:
-            qid = c.get("entity_id")
-            if not qid or qid in seen:
-                continue
-            seen.add(qid)
-            candidates.append(c)
-
-        # 3) filter to "org-ish" entities (helps avoid fruit / units / etc.)
-        removed_by_org_filter = False
-        if candidates:
-            hinted_org = [c for c in candidates if _looks_like_org_by_text(c.get("label", ""), c.get("description", ""))]
-            if hinted_org:
-                candidates = hinted_org
-            else:
-                flags = client.orgish_flags([c.get("entity_id") for c in candidates if c.get("entity_id")])
-                if flags is not None:
-                    org_only = [c for c in candidates if flags.get(c.get("entity_id"), False)]
-                    if org_only:
-                        candidates = org_only
-                    else:
-                        candidates = []
-                        removed_by_org_filter = True
-
-        if log_cb and (i == 1 or i % log_every == 0 or i == total):
-            log_cb(f"    candidates after org filter: {len(candidates)}")
-
-        # 4) minimal enrichment for candidates (website) when domain is provided
-        if domain:
-            for c in candidates:
-                if c.get("candidate_website"):
-                    continue
-                qid = c.get("entity_id")
-                if qid:
-                    mini = client.enrich_entity_minimal(qid)
-                    c["candidate_website"] = mini.get("matched_website")
-
-        # 5) score + classify + enrich top match
-        scored = score_candidates(
-            normalized_name=base_row.get("normalized_name", ""),
-            normalized_domain=domain,
-            candidates=candidates,
-            cfg=mc,
-        )
-
-        if scored:
-            top_conf = float(scored[0]["confidence"])
-            match_status = classify_status(top_conf, mc)
-            top_features = scored[0].get("features", {}) or {}
-            reason = match_reason(top_features)
-            top_qid = scored[0].get("entity_id")
-
-            # domain-match override (same logic as run_pipeline.py)
-            if match_status == "WEAK" and top_qid and top_features.get("domain_match", 0.0) >= 1.0:
-                is_orgish = True
-                try:
-                    flags = client.orgish_flags([top_qid]) or {}
-                    if flags:
-                        is_orgish = bool(flags.get(top_qid, False))
-                except Exception:
-                    pass
-                if is_orgish:
-                    match_status = "LOW"
-                    reason = "domain_match_override"
-
-            top_enrichment = client.enrich_entity(top_qid) if (match_status != "NO_MATCH" and top_qid) else {}
-        else:
-            top_conf = 0.0
-            match_status = "NO_MATCH"
-            reason = "no_org_candidates" if removed_by_org_filter else "no_candidates"
-            top_enrichment = {}
-
-        if log_cb and (i == 1 or i % log_every == 0 or i == total):
-            log_cb(f"    → {match_status} conf={top_conf:.3f} reason={reason}")
-
-        enriched_row, audit = build_outputs(
-            base_row=base_row,
-            scored_candidates=scored,
-            top_enrichment=top_enrichment,
-            match_status=match_status,
-            match_confidence=top_conf,
-            match_reason_top=reason,
-        )
+        match = match_company(base_row, client, mc, top_k=top_k, log=row_log)
+        enriched_row, audit = build_outputs(base_row=base_row, **match)
 
         enriched_rows.append(enriched_row)
         audits.append(audit)
@@ -383,7 +193,7 @@ def main() -> None:
         st.header("Run settings")
 
         # NOTE: Wikidata requests should include a descriptive User-Agent.
-        default_ua = os.environ.get("CIE_USER_AGENT", "CIE-Demo/1.0 (contact: you@example.com)")
+        default_ua = os.environ.get("CIE_USER_AGENT", "CIE-Demo/1.0 (https://github.com/56Percentt/cie-tool)")
         user_agent = st.text_input("User-Agent", value=default_ua, help="Please include a contact email for Wikidata politeness.")
 
         throttle = st.slider("Throttle (seconds between requests)", 0.0, 2.0, 0.2, 0.1)
@@ -392,7 +202,6 @@ def main() -> None:
 
 
         cache_enabled = st.checkbox("Enable on-disk cache", value=True)
-        cache_path = st.text_input("Cache path", value=DEFAULT_CACHE_PATH)
 
         st.divider()
         st.header("Safety limits")
@@ -403,12 +212,6 @@ def main() -> None:
             st.cache_resource.clear()
             st.cache_data.clear()
             st.toast("Cleared Streamlit cache.", icon="🧹")
-        if st.button("Delete Wikidata cache file"):
-            try:
-                Path(cache_path).unlink(missing_ok=True)
-                st.toast("Deleted cache file.", icon="🗑️")
-            except Exception as e:
-                st.warning(f"Couldn't delete cache file: {e}")
 
     df_raw: Optional[pd.DataFrame] = None
 
@@ -428,7 +231,7 @@ def main() -> None:
             df_raw = pd.read_csv(up)
 
             st.write("Preview of uploaded CSV:")
-            st.dataframe(df_raw.head(25), use_container_width=True)
+            st.dataframe(df_raw.head(25), width="stretch")
 
             st.caption("Your CSV should include a company name column (recommended: `company_name`) and optionally `website` or `domain`.")
 
@@ -485,7 +288,7 @@ def main() -> None:
             user_agent=user_agent,
             throttle_seconds=float(throttle),
             cache_enabled=bool(cache_enabled),
-            cache_path=str(cache_path),
+            cache_path=DEFAULT_CACHE_PATH,
         )
 
         with st.spinner("Running enrichment..."):
@@ -520,9 +323,12 @@ def main() -> None:
         st.subheader("Run summary")
         if "match_status" in merged_full.columns:
             counts = merged_full["match_status"].value_counts(dropna=False).to_dict()
-            cols = st.columns(5)
-            for j, k in enumerate(["HIGH", "MEDIUM", "LOW", "WEAK", "NO_MATCH"]):
+            cols = st.columns(6)
+            for j, k in enumerate(["HIGH", "MEDIUM", "LOW", "WEAK", "NO_MATCH", "ERROR"]):
                 cols[j].metric(k, int(counts.get(k, 0)))
+        n_errors = int((enriched_df["match_status"] == "ERROR").sum())
+        if n_errors:
+            st.error(f"Wikidata could not be reached for {n_errors} row(s). They are marked ERROR, not NO_MATCH. Please try again later.")
         st.caption(
             f"Rows: {len(merged_full)} • Avg confidence: {float(merged_full.get('match_confidence', pd.Series([0])).fillna(0).mean()):.3f}"
         )
@@ -566,7 +372,7 @@ def main() -> None:
         )
 
         st.subheader("Enriched CSV")
-        st.dataframe(merged_selected, use_container_width=True, height=520)
+        st.dataframe(merged_selected, width="stretch", height=520)
 
         st.download_button(
             "⬇ Download enriched CSV",
