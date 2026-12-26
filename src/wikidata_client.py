@@ -132,15 +132,24 @@ class WikidataClient:
         if not d:
             return []
 
-        cache_key = f"wd_domain::{d}::{top_k}"
+        cache_key = f"wd_site::{d}::{top_k}"
         cached = self.cache.get(cache_key)
         if cached is not None:
             return cached
 
+        # Look up the usual ways this homepage is written. Exact addresses are indexed, so this
+        # takes about a second. Searching for the domain inside every website takes 20-50 seconds.
+        websites = " ".join(
+            f"<{scheme}://{www}{d}{slash}>"
+            for scheme in ("https", "http")
+            for www in ("", "www.")
+            for slash in ("", "/")
+        )
+
         query = f"""
         SELECT ?item ?itemLabel ?desc ?website ?sitelinks WHERE {{
+          VALUES ?website {{ {websites} }}
           ?item wdt:P856 ?website .
-          FILTER(CONTAINS(LCASE(STR(?website)), "{d}"))
 
           FILTER EXISTS {{
             ?item wdt:P31/wdt:P279* ?cls .
