@@ -8,7 +8,7 @@ import pandas as pd
 import yaml
 
 from src.preprocess import preprocess_input_csv
-from src.utils import SimpleJsonCache
+from src.utils import SimpleJsonCache, row_to_dict
 from src.wikidata_client import WikidataClient
 from src.matcher import match_company
 from src.matching import MatchConfig
@@ -111,7 +111,7 @@ def main() -> None:
 
     with open(out_audit, "w", encoding="utf-8") as audit_f:
         for i, (_, r) in enumerate(df.iterrows(), start=1):
-            base_row = r.to_dict()
+            base_row = row_to_dict(r)
             if i % 50 == 0:
                 print(f"Processed {i} rows in {time.time() - t0:.1f}s", flush=True)
 
@@ -127,6 +127,11 @@ def main() -> None:
     out_df.to_csv(out_csv, index=False)
 
     cache.save()
+
+    if client.error_count:
+        print(f"Warning: {client.error_count} Wikidata request(s) failed, so some details may be missing.")
+    if client.refused:
+        print("Wikidata refused the request (error 403). Set a User-Agent with a real contact address or project URL. Edit user_agent in config.yaml.")
 
     total = len(out_df)
     avg_conf = float(out_df["match_confidence"].fillna(0).mean()) if total else 0.0
