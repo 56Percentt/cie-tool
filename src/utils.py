@@ -6,6 +6,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
+import pandas as pd
+
 
 @dataclass
 class RateLimiter:
@@ -18,6 +20,11 @@ class RateLimiter:
         if elapsed < self.min_interval_s:
             time.sleep(self.min_interval_s - elapsed)
         self._last = time.time()
+
+
+def row_to_dict(row: Any) -> Dict[str, Any]:
+    """DataFrame row to dict, with empty cells as None (pandas 3 stores them as NaN)."""
+    return {k: None if pd.isna(v) else v for k, v in row.to_dict().items()}
 
 
 class SimpleJsonCache:

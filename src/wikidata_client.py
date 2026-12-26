@@ -60,6 +60,7 @@ class WikidataClient:
 
         # Lets callers tell "Wikidata failed" apart from "nothing found"
         self.error_count = 0
+        self.refused = False  # True after a 403, usually caused by a User-Agent without a real contact
 
         self._timeout: Tuple[float, float] = (float(connect_timeout_s), float(read_timeout_s))
 
@@ -74,6 +75,8 @@ class WikidataClient:
             r = self.session.get(url, params=params, timeout=timeout or self._timeout)
             if r.status_code < 400:
                 return r.json()
+            if r.status_code == 403:
+                self.refused = True
         except (requests.RequestException, ValueError):
             pass
         self.error_count += 1

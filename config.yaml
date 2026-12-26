@@ -10,6 +10,7 @@ io:
 retrieval:
   provider: "wikidata"
   top_k: 5
+  # Wikidata requires a real contact. If you run your own copy, use your own email or project URL.
   user_agent: "CIE-Tool/1.0 (https://github.com/56Percentt/cie-tool)"
   throttle_seconds: 0.2
 

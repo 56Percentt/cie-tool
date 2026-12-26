@@ -12,7 +12,7 @@ from src.enrichment import build_outputs
 from src.matcher import match_company
 from src.matching import MatchConfig
 from src.preprocess import clean_website, extract_domain, normalize_company_name
-from src.utils import SimpleJsonCache, safe_str
+from src.utils import SimpleJsonCache, row_to_dict, safe_str
 from src.wikidata_client import WikidataClient
 
 
@@ -142,7 +142,7 @@ def run_cie(
         log_cb(f"Starting enrichment for {total} row(s)...")
 
     for i, (_, r) in enumerate(prep_df.iterrows(), start=1):
-        base_row = r.to_dict()
+        base_row = row_to_dict(r)
 
         row_log = log_cb if log_cb and (i == 1 or i % log_every == 0 or i == total) else None
         if row_log:
@@ -194,7 +194,7 @@ def main() -> None:
 
         # NOTE: Wikidata requests should include a descriptive User-Agent.
         default_ua = os.environ.get("CIE_USER_AGENT", "CIE-Demo/1.0 (https://github.com/56Percentt/cie-tool)")
-        user_agent = st.text_input("User-Agent", value=default_ua, help="Please include a contact email for Wikidata politeness.")
+        user_agent = st.text_input("User-Agent", value=default_ua, help="Wikidata requires a real contact: use your own email address or project URL.")
 
         throttle = st.slider("Throttle (seconds between requests)", 0.0, 2.0, 0.2, 0.1)
         top_k = st.slider("Candidates to retrieve (top_k)", 1, 15, 5, 1)
@@ -292,6 +292,7 @@ def main() -> None:
         )
 
         with st.spinner("Running enrichment..."):
+            client.refused = False  # the client is reused between runs
             enriched_df, audits = run_cie(
                 prep,
                 client=client,
@@ -300,6 +301,7 @@ def main() -> None:
                 log_cb=_log,
                 log_every=int(log_every),
             )
+            st.session_state["wikidata_refused"] = client.refused
 
         # Persist full results in session_state so column selection doesn't re-run enrichment.
         st.session_state.cie_result = {
@@ -329,6 +331,11 @@ def main() -> None:
         n_errors = int((enriched_df["match_status"] == "ERROR").sum())
         if n_errors:
             st.error(f"Wikidata could not be reached for {n_errors} row(s). They are marked ERROR, not NO_MATCH. Please try again later.")
+        n_partial = int(enriched_df["match_reason_top"].fillna("").str.endswith("_partial_data").sum())
+        if n_partial:
+            st.warning(f"Some Wikidata lookups failed for {n_partial} row(s), so their details may be incomplete.")
+        if st.session_state.get("wikidata_refused"):
+            st.error("Wikidata refused the request (error 403). Set a User-Agent with a real contact address or project URL. You can change it under Run settings.")
         st.caption(
             f"Rows: {len(merged_full)} • Avg confidence: {float(merged_full.get('match_confidence', pd.Series([0])).fillna(0).mean()):.3f}"
         )
