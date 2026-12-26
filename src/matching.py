@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, cast
 from urllib.parse import urlparse
@@ -9,6 +10,8 @@ from rapidfuzz.fuzz import token_set_ratio
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 from scipy.sparse import csr_matrix
+
+from .preprocess import normalize_company_name
 
 
 @dataclass
@@ -22,14 +25,14 @@ class MatchConfig:
 
 
 def _domain_match(input_domain: Optional[str], candidate_website: Optional[str]) -> float:
-    """Returns 1.0 if input domain matches/contained in candidate website; else 0.0."""
+    """Returns 1.0 if the candidate website is on the input domain or a subdomain of it; else 0.0."""
     if not input_domain or not candidate_website:
         return 0.0
-    inp = input_domain.lower().strip()
-    cand = candidate_website.lower().strip()
+    inp = _parse_host_and_path(input_domain)["host"]
+    cand = _parse_host_and_path(candidate_website)["host"]
     if not inp or not cand:
         return 0.0
-    return 1.0 if (inp == cand or inp in cand) else 0.0
+    return 1.0 if (cand == inp or cand.endswith("." + inp)) else 0.0
 
 
 def _probability_like(score_0_1: float) -> float:
@@ -135,13 +138,19 @@ def score_candidates(
     candidates: List[Dict[str, Any]],
     cfg: MatchConfig
 ) -> List[Dict[str, Any]]:
+    if not candidates:
+        return []
+
     cand_names = [(c.get("label") or "") for c in candidates]
-    cand_names_norm = [(" ".join(str(x).lower().split())).strip() for x in cand_names]
+    cand_names_norm = [normalize_company_name(x) for x in cand_names]
 
     texts = [normalized_name] + cand_names_norm
-    vectorizer = TfidfVectorizer(ngram_range=(1, 2), min_df=1)
-    X = cast(csr_matrix, vectorizer.fit_transform(texts))
-    sims = cosine_similarity(X.getrow(0), X[1:]).ravel() if len(candidates) else []
+    vectorizer = TfidfVectorizer(ngram_range=(1, 2), min_df=1, token_pattern=r"(?u)\b\w+\b")
+    if any(re.search(r"\w", t) for t in texts):
+        X = cast(csr_matrix, vectorizer.fit_transform(texts))
+        sims = cosine_similarity(X.getrow(0), X[1:]).ravel()
+    else:  # nothing to compare
+        sims = [0.0] * len(candidates)
 
     scored: List[Dict[str, Any]] = []
     for i, c in enumerate(candidates):
@@ -187,8 +196,9 @@ def score_candidates(
     return scored
 
 
-def classify_status(conf: float, cfg: MatchConfig) -> str:
-    if conf >= cfg.thr_high:
+def classify_status(conf: float, cfg: MatchConfig, domain_matched: bool) -> str:
+    # Many companies share a name, so a name alone is never enough for HIGH.
+    if conf >= cfg.thr_high and domain_matched:
         return "HIGH"
     if conf >= cfg.thr_medium:
         return "MEDIUM"
@@ -205,4 +215,4 @@ def match_reason(top_features: Dict[str, float]) -> str:
         return "domain_match"
     if top_features.get("name_fuzzy", 0.0) >= 0.90:
         return "strong_name_match"
-    return "ambiguous_name"
+    return "ambiguous_name"

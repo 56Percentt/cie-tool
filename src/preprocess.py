@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import urlparse
@@ -18,6 +19,8 @@ LEGAL_SUFFIXES = [
 
 _SUFFIX_RE = re.compile(r"\b(" + "|".join(re.escape(s) for s in LEGAL_SUFFIXES) + r")\b", re.IGNORECASE)
 _WS_RE = re.compile(r"\s+")
+# Letters (any script), digits, dots and hyphens only: the domain goes into a Wikidata query
+_DOMAIN_RE = re.compile(r"[\w-]+(\.[\w-]+)+")
 
 
 def normalize_company_name(name: str) -> str:
@@ -25,8 +28,17 @@ def normalize_company_name(name: str) -> str:
     if not s:
         return ""
 
-    s = re.sub(r"[&/]", " ", s)
-    s = re.sub(r"[^a-z0-9\s]", " ", s)
+    # Strip accents from Latin letters only ("nestlé" -> "nestle"); other scripts keep their marks
+    out = []
+    for ch in unicodedata.normalize("NFC", s):
+        base = unicodedata.normalize("NFD", ch)[0]
+        out.append(base if "a" <= base <= "z" else ch)
+    s = "".join(out)
+
+    s = re.sub(r"(?<=\w)&(?=\w)", "\0", s)  # keep the ampersand in names like "at&t"
+    s = "".join(
+        ch if ch.isspace() or ch == "\0" or unicodedata.category(ch)[0] in "LMN" else " " for ch in s
+    ).replace("\0", "&")
     s = _SUFFIX_RE.sub(" ", s)
     s = _WS_RE.sub(" ", s).strip()
     return s
@@ -54,8 +66,10 @@ def extract_domain(cleaned_website: Optional[str]) -> Optional[str]:
         return None
     try:
         parsed = urlparse(cleaned_website)
-        d = (parsed.netloc or "").lower().strip(".")
-        return d or None
+        d = (parsed.hostname or "").lower().strip(".")
+        if d.startswith("www."):
+            d = d[4:]
+        return d if _DOMAIN_RE.fullmatch(d) else None
     except Exception:
         return None
 
@@ -101,4 +115,4 @@ def preprocess_input_csv(input_path: str) -> PreprocessResult:
         n_rows=n_rows,
         n_missing_website=n_missing_website,
         n_missing_company_name=n_missing_company_name,
-    )
+    )

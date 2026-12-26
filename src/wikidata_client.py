@@ -39,7 +39,7 @@ class WikidataClient:
     ):
         self.session = requests.Session()
 
-        ua = (user_agent or "").strip() or "cie_tool/1.0 (requests; contact: you@example.com)"
+        ua = (user_agent or "").strip() or "cie_tool/1.0 (requests; https://github.com/56Percentt/cie-tool)"
         self.session.headers.update({"User-Agent": ua})
 
         retry = Retry(
@@ -58,6 +58,9 @@ class WikidataClient:
         self.limiter = RateLimiter(min_interval_s=float(throttle_seconds))
         self.cache = cache
 
+        # Lets callers tell "Wikidata failed" apart from "nothing found"
+        self.error_count = 0
+
         self._timeout: Tuple[float, float] = (float(connect_timeout_s), float(read_timeout_s))
 
     def _get_json(
@@ -69,13 +72,12 @@ class WikidataClient:
         self.limiter.wait()
         try:
             r = self.session.get(url, params=params, timeout=timeout or self._timeout)
-            if r.status_code >= 400:
-                return None
-            return r.json()
-        except requests.RequestException:
-            return None
-        except ValueError:
-            return None
+            if r.status_code < 400:
+                return r.json()
+        except (requests.RequestException, ValueError):
+            pass
+        self.error_count += 1
+        return None
 
     # ---------------------------
     # Candidate search: name
@@ -383,4 +385,4 @@ class WikidataClient:
         }
 
         self.cache.set(cache_key, out)
-        return out
+        return out

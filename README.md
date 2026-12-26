@@ -13,6 +13,8 @@ Given a company name (and optionally a domain/website), the tool:
 * searches Wikidata for candidate entities
 * filters/ranks candidates and selects the best match
 * assigns a match status + confidence score
+* marks a match HIGH only when the website domain also matches, because many companies share a name
+* marks a row ERROR, not NO_MATCH, when Wikidata cannot be reached
 * returns an enriched CSV with additional fields (e.g., matched entity id/name/domain, location, industry, etc.)
 
 ---
